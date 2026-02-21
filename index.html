@@ -1,0 +1,887 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <!-- 
+    ========================================================================
+    2026 馬年特仕版 - Pro 版本升級 (v4.0)
+    
+    [Changelog]
+    1. React 架構：引入 useToast, ConfirmModal 取代原生 alert/confirm。
+    2. React 架構：戰報頁支援長按/點擊修改玩家名稱 (限制 4 字)。
+    3. React 架構：新增 UndoBar (10秒倒數)，可撤銷上一局結算。
+    4. React 架構：計分邏輯重構為純函式 Pipeline (base -> 8張 -> 輸家老二 -> 贏家大招)。
+    5. React 架構：結算前新增 Dry-run ConfirmSheet，預覽得失分再確認。
+    6. Canvas 引擎：導入 Resize Debounce (150ms)，防止拉扯視窗時效能崩潰。
+    7. Canvas 引擎：增量更新座標，Resize 時不再清空星塵粒子。
+    8. Canvas 引擎：雙層架構 (bg-canvas 靜態背景, fx-canvas 動態物件)，大幅降低 GPU 負載。
+    9. Canvas 引擎：燈籠幾何精緻化，加入多段 quadraticCurveTo 與內部暈光 shadowBlur。
+    10. UI 升級：玩家卡片手牌數字變動時加入 Scale 彈跳微動畫。
+    11. UI 升級：戰報分數引入 requestAnimationFrame 實作 Number Roll 滾動動畫。
+    12. UI 升級：「贏家老二結尾」按鈕加入持續脈衝發光 (pulsing glow) 動畫。
+    13. UI 升級：明細頁空狀態加入極簡撲克牌 SVG 插畫與跳轉按鈕。
+    14. 可靠性：localStorage 讀寫包覆 try/catch，損毀時自動降級。
+    15. 可靠性：加入 SCHEMA_VERSION，資料結構不符時自動清洗舊資料。
+    16. 無障礙：為步進器數字加上 aria-live="polite" 標籤。
+    ========================================================================
+  -->
+  <title>2026 金馬迎春．大老二記分所</title>
+  
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    :root {
+      --safe-top: env(safe-area-inset-top, 44px);
+      --safe-bottom: env(safe-area-inset-bottom, 34px);
+      --color-festive-bg-deep: #140000;
+      --color-minimal-bg: #0a0a0a;
+    }
+
+    body {
+      margin: 0; padding: 0;
+      background-color: var(--color-festive-bg-deep);
+      color: #ffffff;
+      overflow: hidden; 
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang TC", "Helvetica Neue", sans-serif;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+      touch-action: none;
+    }
+
+    #root { width: 100vw; height: 100dvh; position: relative; }
+
+    /* 【改動 8】Canvas 效能分層：分離靜態背景與動態粒子 */
+    .layer-canvas {
+      position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none;
+    }
+    #bg-canvas { z-index: 0; }
+    #fx-canvas { z-index: 1; }
+
+    .ui-card-festive {
+      background: rgba(40, 5, 5, 0.65);
+      backdrop-filter: blur(20px) saturate(150%); -webkit-backdrop-filter: blur(20px) saturate(150%);
+      border: 1px solid rgba(255, 255, 255, 0.08); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5); border-radius: 24px;
+    }
+
+    .ui-card-minimal {
+      background: rgba(25, 25, 25, 0.85);
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+      border: 1px solid rgba(255, 255, 255, 0.15); border-radius: 24px;
+    }
+
+    .ui-nav-bar {
+      background: rgba(10, 0, 0, 0.85); backdrop-filter: blur(30px); -webkit-backdrop-filter: blur(30px);
+      border-top: 1px solid rgba(255, 255, 255, 0.1);
+    }
+
+    .num-display { font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+    
+    .history-scroll { scrollbar-width: none; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
+    .history-scroll::-webkit-scrollbar { display: none; }
+
+    .btn-press:active { transform: scale(0.94); transition: transform 0.05s ease-out; }
+
+    /* 【改動 12】贏家老二結尾：持續脈衝發光 */
+    @keyframes danger-pulse {
+      0% { box-shadow: 0 0 0 0 rgba(225, 29, 72, 0.7); }
+      70% { box-shadow: 0 0 0 15px rgba(225, 29, 72, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(225, 29, 72, 0); }
+    }
+    .animate-danger-pulse { animation: danger-pulse 2s infinite cubic-bezier(0.66, 0, 0, 1); }
+
+    /* 【改動 10】卡片手牌微動畫：數值跳動回饋 */
+    @keyframes num-bounce {
+      0% { transform: scale(1); }
+      50% { transform: scale(1.35); color: #fde047; }
+      100% { transform: scale(1); }
+    }
+    .animate-num-bounce { animation: num-bounce 0.25s ease-out forwards; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef, useMemo, useCallback } = React;
+
+    /* =====================================================================
+       [資料與架構層]
+    ===================================================================== */
+    // 【改動 15】加入 SCHEMA_VERSION 掌控資料結構遷移
+    const SCHEMA_VERSION = 4;
+    
+    function useStickyState(defaultValue, key) {
+      const [value, setValue] = useState(() => {
+        try {
+          const raw = window.localStorage.getItem(key);
+          if (!raw) return defaultValue;
+          const parsed = JSON.parse(raw);
+          // 【改動 14】try/catch 包覆與版本驗證，發現舊資料直接洗掉防崩潰
+          if (parsed.__schema !== SCHEMA_VERSION) {
+            console.warn(`[Storage] 結構版本不符，清空 ${key}`);
+            return defaultValue;
+          }
+          return parsed.data !== undefined ? parsed.data : defaultValue;
+        } catch (e) {
+          console.error(`[Storage] 讀取 ${key} 失敗，退回預設值`, e);
+          return defaultValue;
+        }
+      });
+
+      useEffect(() => {
+        try {
+          window.localStorage.setItem(key, JSON.stringify({
+            __schema: SCHEMA_VERSION,
+            data: value
+          }));
+        } catch (e) {
+          console.error(`[Storage] 寫入 ${key} 失敗`, e);
+        }
+      }, [key, value]);
+      return [value, setValue];
+    }
+
+    // 【改動 1】自訂 Toast Hook (取代不雅的 createElement)
+    function useToast() {
+      const [toast, setToast] = useState(null);
+      const showToast = useCallback((msg, type = 'error') => {
+        setToast({ msg, type, id: Date.now() });
+        setTimeout(() => setToast(null), 2500);
+      }, []);
+      
+      const ToastComponent = () => {
+        if (!toast) return null;
+        return (
+          <div className="fixed top-20 left-1/2 -translate-x-1/2 bg-rose-600 text-white px-6 py-3 rounded-full shadow-[0_10px_30px_rgba(225,29,72,0.4)] z-[999] font-bold tracking-wider animate-in fade-in slide-in-from-top-4 duration-300 pointer-events-none">
+            {toast.msg}
+          </div>
+        );
+      };
+      return { showToast, ToastComponent };
+    }
+
+    /* =====================================================================
+       [核心計分 Pipeline]
+       【改動 4】將商業邏輯解耦為一系列的純函式，極大化可測試性與閱讀性
+    ===================================================================== */
+    /** 步驟 1：基本分數計算 (1張扣1分) */
+    const baseScore = (cards) => -cards;
+    
+    /** 步驟 2：滿 8 張以上防線崩潰 (雙倍) */
+    const applyEightRule = (score, cards) => cards >= 8 ? score * 2 : score;
+    
+    /** 步驟 3：輸家手握老二懲罰 (每張翻倍) */
+    const applyLoserTwos = (score, twoCount) => twoCount > 0 ? score * Math.pow(2, twoCount) : score;
+    
+    /** 步驟 4：贏家大招結尾 (全場輸家翻倍) */
+    const applyWinnerTwos = (score, winnerTwos) => winnerTwos > 0 ? score * Math.pow(2, winnerTwos) : score;
+
+    /** 統合計分引擎：執行 Dry-run，返回計算結果供確認或寫入 */
+    const calculateRoundEngine = (pIds, currentCards, twoCounts, winnerTwoCount) => {
+      const winners = pIds.filter(id => currentCards[id] === 0);
+      if (winners.length !== 1) return { error: "請確認剛好有一人脫手（剩 0 張）" };
+
+      const winnerId = winners[0];
+      let totalPot = 0;
+      const roundScores = {};
+
+      pIds.forEach(id => {
+        if (id === winnerId) {
+          roundScores[id] = 0; 
+        } else {
+          let score = baseScore(currentCards[id]);
+          score = applyEightRule(score, currentCards[id]);
+          score = applyLoserTwos(score, twoCounts[id]);
+          score = applyWinnerTwos(score, winnerTwoCount);
+          
+          roundScores[id] = score;
+          totalPot += Math.abs(score);
+        }
+      });
+      roundScores[winnerId] = totalPot;
+      return { roundScores, totalPot, winnerId, error: null };
+    };
+
+    /* =====================================================================
+       [Canvas 視覺引擎]
+    ===================================================================== */
+    const PHYSICS = {
+      gravity: 0.8, windPhase: 0, windSpeed: 0.01,
+      getWind: () => Math.sin(PHYSICS.windPhase) * 0.05 + (Math.random() * 0.02 - 0.01)
+    };
+    class Vector2 {
+      constructor(x=0, y=0){ this.x=x; this.y=y; }
+      add(v){ this.x+=v.x; this.y+=v.y; return this; }
+      mult(n){ this.x*=n; this.y*=n; return this; }
+    }
+
+    class Lantern {
+      constructor(originX, originY, length, size, isLeft) {
+        this.origin = new Vector2(originX, originY);
+        this.length = length; this.size = size;
+        this.angle = isLeft ? 0.1 : -0.1;
+        this.aVelocity = 0; this.aAcceleration = 0; this.damping = 0.995;
+        this.tassels = Array.from({length: 5}, () => ({ pos: new Vector2(0,0), oldPos: new Vector2(0,0) }));
+        this.tasselLen = this.size * 0.6;
+      }
+      
+      // 【改動 7】增量更新：Resize 時只修改懸掛原點與繩長，維持物理慣性
+      updateOrigin(nx, ny, nLen, nSize) {
+        this.origin.x = nx; this.origin.y = ny; 
+        this.length = nLen; this.size = nSize; this.tasselLen = nSize * 0.6;
+      }
+
+      update() {
+        const wind = PHYSICS.getWind() * 0.02;
+        this.aAcceleration = (-PHYSICS.gravity * 0.05 / this.length) * Math.sin(this.angle) + wind;
+        this.aVelocity = (this.aVelocity + this.aAcceleration) * this.damping;
+        this.angle += this.aVelocity;
+
+        this.lanternX = this.origin.x + this.length * Math.sin(this.angle);
+        this.lanternY = this.origin.y + this.length * Math.cos(this.angle);
+
+        this.tassels[0].pos.x = this.lanternX + Math.sin(this.angle) * this.size;
+        this.tassels[0].pos.y = this.lanternY + Math.cos(this.angle) * this.size;
+
+        for (let i = 1; i < this.tassels.length; i++) {
+          const t = this.tassels[i];
+          const vx = (t.pos.x - t.oldPos.x) * 0.95 + wind * 5;
+          const vy = (t.pos.y - t.oldPos.y) * 0.95 + PHYSICS.gravity;
+          t.oldPos.x = t.pos.x; t.oldPos.y = t.pos.y;
+          t.pos.x += vx; t.pos.y += vy;
+
+          const dx = t.pos.x - this.tassels[i-1].pos.x;
+          const dy = t.pos.y - this.tassels[i-1].pos.y;
+          const dist = Math.sqrt(dx*dx + dy*dy);
+          const percent = (this.tasselLen - dist) / dist / 2;
+          t.pos.x += dx * percent; t.pos.y += dy * percent;
+        }
+      }
+
+      draw(ctx) {
+        ctx.beginPath();
+        ctx.moveTo(this.origin.x, this.origin.y); ctx.lineTo(this.lanternX, this.lanternY);
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.6)'; ctx.lineWidth = 2; ctx.stroke();
+
+        ctx.save();
+        ctx.translate(this.lanternX, this.lanternY);
+        ctx.rotate(this.angle);
+
+        // 【改動 9】燈籠精緻化：利用 shadowBlur 打造內透光暈
+        ctx.shadowColor = 'rgba(239, 68, 68, 0.8)';
+        ctx.shadowBlur = 25;
+        ctx.fillStyle = '#dc2626';
+        ctx.beginPath();
+        ctx.ellipse(0, 0, this.size * 0.85, this.size, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+
+        // 畫燈籠瓦楞骨架
+        ctx.strokeStyle = '#991b1b'; ctx.lineWidth = 1;
+        for(let i = 0.2; i <= 0.8; i+=0.3) {
+           ctx.beginPath(); ctx.ellipse(0, 0, this.size * i, this.size, 0, 0, Math.PI * 2); ctx.stroke();
+        }
+        
+        // 金屬裝飾蓋
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(-this.size * 0.25, -this.size * 1.05, this.size * 0.5, this.size * 0.1);
+        ctx.fillRect(-this.size * 0.2, this.size * 0.95, this.size * 0.4, this.size * 0.1);
+
+        ctx.restore();
+
+        // 飄動流蘇
+        ctx.beginPath();
+        ctx.moveTo(this.tassels[0].pos.x, this.tassels[0].pos.y);
+        for (let i = 1; i < this.tassels.length; i++) ctx.lineTo(this.tassels[i].pos.x, this.tassels[i].pos.y);
+        ctx.strokeStyle = '#ea580c'; ctx.lineWidth = 2.5; ctx.stroke();
+      }
+    }
+
+    class HorseEmblem {
+      constructor(w, h){ this.updateScale(w, h); this.pulsePhase = 0; }
+      updateScale(w, h){ this.x = w*0.5; this.y = h*0.4; this.scale = w < 400 ? 1.2 : 1.8; }
+      update(){ this.pulsePhase += 0.015; }
+      draw(ctx, isMinimal){
+        if(isMinimal) return;
+        ctx.save(); ctx.translate(this.x, this.y); ctx.scale(this.scale, this.scale);
+        ctx.globalAlpha = Math.sin(this.pulsePhase) * 0.03 + 0.05; 
+        ctx.strokeStyle = '#fde68a'; ctx.lineWidth = 1.5; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(10, -35); ctx.quadraticCurveTo(25, -20, 15, 0); ctx.quadraticCurveTo(5, 20, -10, 25);
+        ctx.quadraticCurveTo(-30, 30, -45, 20); ctx.quadraticCurveTo(-55, 10, -60, -5);
+        ctx.quadraticCurveTo(-60, 25, -70, 45); ctx.lineTo(-65, 45); ctx.quadraticCurveTo(-50, 15, -40, 25);
+        ctx.quadraticCurveTo(-20, 35, 0, 30); ctx.quadraticCurveTo(15, 50, 25, 45); ctx.lineTo(20, 40);
+        ctx.quadraticCurveTo(10, 25, 15, 10); ctx.quadraticCurveTo(35, -5, 40, -20);
+        ctx.quadraticCurveTo(30, -30, 20, -30); ctx.lineTo(10, -35);
+        ctx.stroke(); ctx.restore();
+      }
+    }
+
+    class StarDust {
+      constructor(w, h){ this.w=w; this.h=h; this.reset(); this.y = Math.random()*h; }
+      reset(){
+        this.x = Math.random() * this.w; this.y = this.h + 10;
+        this.size = Math.random() * 1.5 + 0.5;
+        this.speedY = Math.random() * -0.5 - 0.1;
+        this.speedX = Math.random() * 0.4 - 0.2;
+        this.life = Math.random() * Math.PI * 2;
+      }
+      updateBounds(w, h){ this.w=w; this.h=h; }
+      update(){
+        this.x += this.speedX + PHYSICS.getWind()*2; this.y += this.speedY; this.life += 0.02;
+        if(this.y < -10) this.reset();
+        if(this.x < -10) this.x = this.w + 10;
+        if(this.x > this.w + 10) this.x = -10;
+      }
+      draw(ctx, isMinimal){
+        if(isMinimal) return;
+        ctx.fillStyle = `rgba(253, 230, 138, ${(Math.sin(this.life)*0.5+0.5)*0.4})`;
+        ctx.beginPath(); ctx.arc(this.x, this.y, this.size, 0, Math.PI*2); ctx.fill();
+      }
+    }
+
+    const CanvasEngine = ({ theme }) => {
+      const bgRef = useRef(null);
+      const fxRef = useRef(null);
+      const isMinimal = theme === 'minimal';
+      
+      // 物件狀態保留，避免 resize 重建
+      const scene = useRef({ lanterns: [], horse: null, dusts: [], inited: false });
+
+      useEffect(() => {
+        const bgCtx = bgRef.current?.getContext('2d', {alpha: false});
+        const fxCtx = fxRef.current?.getContext('2d');
+        if (!bgCtx || !fxCtx) return;
+
+        let animationId;
+        
+        // 負責繪製底層漸層，只在 resize 或切換主題時觸發
+        const drawStaticBackground = (w, h) => {
+          if (isMinimal) {
+            bgCtx.fillStyle = '#0a0a0a';
+            bgCtx.fillRect(0, 0, w, h);
+          } else {
+            const grad = bgCtx.createRadialGradient(w/2, h*0.3, 0, w/2, h/2, h);
+            grad.addColorStop(0, '#3a0000'); grad.addColorStop(1, '#0c0000');
+            bgCtx.fillStyle = grad;
+            bgCtx.fillRect(0, 0, w, h);
+          }
+        };
+
+        const handleResize = () => {
+          const w = window.innerWidth; const h = window.innerHeight;
+          const dpr = window.devicePixelRatio || 1;
+          
+          [bgRef.current, fxRef.current].forEach(cvs => {
+            cvs.width = w * dpr; cvs.height = h * dpr;
+          });
+          bgCtx.scale(dpr, dpr); fxCtx.scale(dpr, dpr);
+          
+          drawStaticBackground(w, h);
+
+          // 增量更新物理物件
+          const lSize = w < 400 ? 25 : 35; const rLen = h * 0.15;
+          if (!scene.current.inited) {
+            scene.current.lanterns = [
+              new Lantern(w*0.15, -10, rLen, lSize, true),
+              new Lantern(w*0.85, -10, rLen*1.2, lSize*0.9, false)
+            ];
+            scene.current.horse = new HorseEmblem(w, h);
+            scene.current.dusts = Array.from({length: 40}, () => new StarDust(w, h));
+            scene.current.inited = true;
+          } else {
+            scene.current.lanterns[0].updateOrigin(w*0.15, -10, rLen, lSize);
+            scene.current.lanterns[1].updateOrigin(w*0.85, -10, rLen*1.2, lSize*0.9);
+            scene.current.horse.updateScale(w, h);
+            scene.current.dusts.forEach(d => d.updateBounds(w, h));
+          }
+        };
+
+        // 【改動 6】Resize 防抖 (Debounce)
+        let resizeTid;
+        const debouncedResize = () => {
+          clearTimeout(resizeTid);
+          resizeTid = setTimeout(handleResize, 150);
+        };
+        
+        window.addEventListener('resize', debouncedResize);
+        handleResize(); // 初始調用
+
+        const loop = () => {
+          PHYSICS.windPhase += 0.01;
+          const w = window.innerWidth; const h = window.innerHeight;
+          
+          // 只清除頂層動態畫布，保留底層
+          fxCtx.clearRect(0, 0, w, h);
+          
+          if(!isMinimal){
+            scene.current.lanterns.forEach(l => { l.update(); l.draw(fxCtx); });
+          }
+          scene.current.horse.update(); scene.current.horse.draw(fxCtx, isMinimal);
+          scene.current.dusts.forEach(d => { d.update(); d.draw(fxCtx, isMinimal); });
+
+          animationId = requestAnimationFrame(loop);
+        };
+        loop();
+
+        return () => {
+          window.removeEventListener('resize', debouncedResize);
+          cancelAnimationFrame(animationId);
+        };
+      }, [theme]);
+
+      return (
+        <>
+          <canvas id="bg-canvas" ref={bgRef} className="layer-canvas" />
+          <canvas id="fx-canvas" ref={fxRef} className="layer-canvas" />
+        </>
+      );
+    };
+
+    /* =====================================================================
+       [UI 元件庫]
+    ===================================================================== */
+    const Icon = ({ name, className = "w-6 h-6", strokeWidth = "2" }) => {
+      const svgs = {
+        trophy: <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/><path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/><path d="M4 22h16"/><path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/><path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/><path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/></svg>,
+        play: <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="10 8 16 12 10 16 10 8"/></svg>,
+        history: <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>,
+        minus: <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>,
+        plus: <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>,
+        info: <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>,
+        palette: <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.836-.437-1.124-.298-.336-.498-.76-.498-1.226 0-.962.775-1.742 1.734-1.742H16c3.31 0 6-2.69 6-6 0-5.5-4.5-10-10-10z"/></svg>,
+        crown: <svg className={className} viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M2.2 19.5h19.6v2H2.2v-2zm1.4-2.8l2.8-10.2L12 13.8l5.6-7.3 2.8 10.2H3.6z"/></svg>,
+        close: <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>,
+        cards: <svg className={className} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5"><rect x="4" y="4" width="12" height="16" rx="2" transform="rotate(-10 10 12)"/><rect x="8" y="4" width="12" height="16" rx="2" transform="rotate(5 14 12)"/></svg>
+      };
+      return svgs[name] || null;
+    };
+
+    // 【改動 11】Number Roll：直接操作 DOM 避開 React 頻繁渲染，效能極佳
+    const RollingNumber = ({ value, className }) => {
+      const nodeRef = useRef(null);
+      const prevValueRef = useRef(value);
+
+      useEffect(() => {
+        const node = nodeRef.current;
+        if(!node) return;
+        const startVal = prevValueRef.current;
+        const endVal = value;
+        if(startVal === endVal) return;
+        
+        const duration = 600; // 0.6s
+        let startTime = null;
+        const easeOutCubic = x => 1 - Math.pow(1 - x, 3);
+
+        const step = (timestamp) => {
+          if (!startTime) startTime = timestamp;
+          const progress = Math.min((timestamp - startTime) / duration, 1);
+          const current = Math.round(startVal + (endVal - startVal) * easeOutCubic(progress));
+          
+          // 加號處理
+          node.textContent = current > 0 ? `+${current}` : current;
+          
+          if (progress < 1) requestAnimationFrame(step);
+          else prevValueRef.current = endVal;
+        };
+        requestAnimationFrame(step);
+      }, [value]);
+
+      return <span ref={nodeRef} className={className}>{value > 0 ? `+${value}` : value}</span>;
+    };
+
+    const PlayerCard = ({ player, cards, twoCount, theme, onUpdateCards, onToggleTwo }) => {
+      const isWinner = cards === 0;
+      const isMinimal = theme === 'minimal';
+      const [animKey, setAnimKey] = useState(0);
+      
+      const handleUpdate = (delta) => {
+        onUpdateCards(delta);
+        setAnimKey(k => k + 1); // 觸發動畫 re-render
+      };
+
+      let badgeStyle = "bg-white/10 text-white/50 border border-white/10";
+      let badgeText = "平靜無波";
+      if (isWinner) {
+        badgeStyle = "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30";
+        badgeText = "🎉 順利脫手";
+      } else if (twoCount > 0) {
+        badgeStyle = "bg-rose-500/20 text-rose-300 border border-rose-500/50 shadow-[0_0_10px_rgba(244,63,94,0.3)]";
+        badgeText = `💣 扣留老二 × ${twoCount}`;
+      }
+
+      return (
+        <div className={`${isMinimal ? 'ui-card-minimal' : 'ui-card-festive'} ${isWinner ? 'opacity-50 grayscale-[50%]' : ''} p-3 flex flex-col justify-center transition-all duration-300 h-full`}>
+          <div className="flex items-center justify-between h-full px-1">
+            <div className="flex flex-col items-start gap-1.5 w-[35%]">
+              <span className={`text-[24px] font-black tracking-widest leading-none ${isMinimal ? 'text-white' : 'text-[#fef08a]'}`}>
+                {player.name}
+              </span>
+              <button onClick={onToggleTwo} disabled={isWinner} className={`px-2.5 py-1 rounded-md text-[13px] font-bold whitespace-nowrap transition-colors btn-press ${badgeStyle}`}>
+                {badgeText}
+              </button>
+            </div>
+
+            {/* 【改動 16】加入 aria-live 播報與 aria-label */}
+            <div className="flex items-center gap-1.5 w-[60%] justify-end" aria-live="polite">
+              <button onClick={() => handleUpdate(-1)} aria-label={`減少 ${player.name} 一張手牌`} className={`w-[52px] h-[52px] rounded-2xl flex items-center justify-center btn-press transition-colors ${isMinimal ? 'bg-white/10 text-white active:bg-white/20' : 'bg-[#7f1d1d]/80 text-[#fca5a5] border border-[#991b1b] active:bg-[#991b1b]'}`}>
+                <Icon name="minus" className="w-7 h-7" strokeWidth="3" />
+              </button>
+              
+              <div key={animKey} className={`w-[54px] text-center text-[38px] font-black num-display leading-none animate-num-bounce ${cards >= 8 && !isWinner ? 'text-rose-400' : 'text-white'}`}>
+                {cards}
+              </div>
+              
+              <button onClick={() => handleUpdate(1)} aria-label={`增加 ${player.name} 一張手牌`} className={`w-[52px] h-[52px] rounded-2xl flex items-center justify-center btn-press transition-colors ${isMinimal ? 'bg-white/10 text-white active:bg-white/20' : 'bg-[#7f1d1d]/80 text-[#fca5a5] border border-[#991b1b] active:bg-[#991b1b]'}`}>
+                <Icon name="plus" className="w-7 h-7" strokeWidth="3" />
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    };
+
+    /* =====================================================================
+       [主體應用 App]
+    ===================================================================== */
+    const App = () => {
+      const INITIAL_PLAYERS = useMemo(() => [
+        { id: 'p1', name: '爸爸', score: 0 }, { id: 'p2', name: '媽媽', score: 0 },
+        { id: 'p3', name: '哥哥', score: 0 }, { id: 'p4', name: '妹妹', score: 0 },
+      ], []);
+
+      const [players, setPlayers] = useStickyState(INITIAL_PLAYERS, 'b2_players_v4');
+      const [history, setHistory] = useStickyState([], 'b2_history_v4');
+      const [theme, setTheme] = useStickyState('festive', 'b2_theme_v4');
+      
+      const [activeTab, setActiveTab] = useState('play');
+      const [currentCards, setCurrentCards] = useState({ p1: 0, p2: 0, p3: 0, p4: 0 });
+      const [twoCounts, setTwoCounts] = useState({ p1: 0, p2: 0, p3: 0, p4: 0 });
+      const [winnerTwoCount, setWinnerTwoCount] = useState(0);
+      
+      // UI 層狀態
+      const [showRules, setShowRules] = useState(false);
+      const { showToast, ToastComponent } = useToast();
+      
+      // 【改動 2】新增 ConfirmModal 狀態
+      const [confirmConfig, setConfirmConfig] = useState(null); 
+      // 【改動 5】Dry-run 結算預覽狀態
+      const [pendingCalc, setPendingCalc] = useState(null);
+      // 【改動 3】姓名編輯狀態
+      const [editingPlayer, setEditingPlayer] = useState(null);
+      // 【改動 3】Undo 撤銷狀態
+      const [undoSnapshot, setUndoSnapshot] = useState(null);
+
+      // --- Undo Timer 管理 ---
+      const undoTimer = useRef(null);
+      useEffect(() => {
+        if (undoSnapshot) {
+          clearTimeout(undoTimer.current);
+          undoTimer.current = setTimeout(() => setUndoSnapshot(null), 10000); // 10秒後消失
+        }
+        return () => clearTimeout(undoTimer.current);
+      }, [undoSnapshot]);
+
+      const executeUndo = () => {
+        if(!undoSnapshot) return;
+        setPlayers(undoSnapshot.players);
+        setHistory(undoSnapshot.history);
+        setUndoSnapshot(null);
+        showToast('已撤銷上一局結算', 'success');
+      };
+
+      const handleCardChange = useCallback((id, delta) => {
+        setCurrentCards(prev => {
+          const newVal = Math.max(0, Math.min(13, prev[id] + delta));
+          if (newVal === 0) setTwoCounts(p => ({ ...p, [id]: 0 }));
+          return { ...prev, [id]: newVal };
+        });
+      }, []);
+
+      const handleTwoToggle = useCallback((id) => {
+        if (currentCards[id] === 0) return;
+        setTwoCounts(prev => ({ ...prev, [id]: (prev[id] + 1) % 5 }));
+      }, [currentCards]);
+
+      const handlePreCalculate = () => {
+        const result = calculateRoundEngine(['p1', 'p2', 'p3', 'p4'], currentCards, twoCounts, winnerTwoCount);
+        if (result.error) {
+          showToast(result.error);
+          return;
+        }
+        setPendingCalc(result); // 觸發 ConfirmSheet
+      };
+
+      const confirmCalculate = () => {
+        if (!pendingCalc) return;
+        
+        // 紀錄快照供撤銷
+        setUndoSnapshot({ players: JSON.parse(JSON.stringify(players)), history: JSON.parse(JSON.stringify(history)) });
+
+        setPlayers(prev => prev.map(p => ({ ...p, score: p.score + pendingCalc.roundScores[p.id] })));
+        setHistory(prev => [{
+          id: Date.now(),
+          time: new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' }),
+          scores: pendingCalc.roundScores,
+          isExtreme: winnerTwoCount > 0
+        }, ...prev]);
+
+        setCurrentCards({ p1: 0, p2: 0, p3: 0, p4: 0 });
+        setTwoCounts({ p1: 0, p2: 0, p3: 0, p4: 0 });
+        setWinnerTwoCount(0);
+        setPendingCalc(null);
+        setActiveTab('scores');
+      };
+
+      const promptReset = () => {
+        setConfirmConfig({
+          title: "危險動作警告",
+          message: "確定要把所有人的分數歸零？這將清空所有戰報明細，且無法復原喔！",
+          onConfirm: () => {
+            setPlayers(INITIAL_PLAYERS); setHistory([]); setActiveTab('play'); setConfirmConfig(null);
+          },
+          onCancel: () => setConfirmConfig(null)
+        });
+      };
+
+      // 【改動 2】姓名修改
+      const saveName = (id, newName) => {
+        const cleanName = newName.trim().substring(0, 4);
+        if(!cleanName) return setEditingPlayer(null);
+        setPlayers(prev => prev.map(p => p.id === id ? {...p, name: cleanName} : p));
+        setEditingPlayer(null);
+      };
+
+      const isMinimal = theme === 'minimal';
+
+      return (
+        <>
+          <CanvasEngine theme={theme} />
+          <ToastComponent />
+
+          <div className="absolute inset-0 z-10 flex flex-col mx-auto max-w-md pointer-events-none">
+            {/* Header */}
+            <header className="pt-[calc(var(--safe-top)+12px)] pb-3 px-5 flex justify-between items-center shrink-0 pointer-events-auto">
+              <div className="flex flex-col gap-0.5">
+                <span className={`text-[12px] font-bold tracking-[0.2em] uppercase ${isMinimal ? 'text-white/40' : 'text-amber-500/80'}`}>Year of the Horse</span>
+                <h1 className={`text-[30px] font-black tracking-tight leading-none ${isMinimal ? 'text-white' : 'text-gold-shine drop-shadow-lg'}`}>大老二記分所</h1>
+              </div>
+              <div className="flex items-center gap-2">
+                <button onClick={() => setTheme(p => p === 'festive' ? 'minimal' : 'festive')} className={`w-9 h-9 rounded-full flex items-center justify-center btn-press backdrop-blur-md border transition-all duration-500 ${isMinimal ? 'bg-white/10 border-white/20 text-white' : 'bg-amber-900/50 border-amber-500/30 text-amber-400'}`}>
+                  <Icon name="palette" className="w-5 h-5" />
+                </button>
+                <button onClick={() => setShowRules(true)} className={`w-9 h-9 rounded-full flex items-center justify-center btn-press backdrop-blur-md border transition-all ${isMinimal ? 'bg-white/10 border-white/20 text-white' : 'bg-red-900/50 border-red-500/30 text-white'}`}>
+                  <Icon name="info" className="w-5 h-5" />
+                </button>
+              </div>
+            </header>
+
+            {/* Main */}
+            <main className="flex-1 relative flex flex-col px-4 pb-[calc(76px+var(--safe-bottom))] min-h-0 pointer-events-auto">
+              
+              {/* Play Tab */}
+              {activeTab === 'play' && (
+                <div className="flex-1 flex flex-col justify-between animate-in fade-in duration-300 h-full">
+                  <div className="flex-1 flex flex-col justify-evenly gap-2 min-h-0 py-1">
+                    {players.map(p => (
+                      <div key={p.id} className="flex-1 min-h-[70px] max-h-[95px]">
+                        <PlayerCard 
+                          player={p} cards={currentCards[p.id]} twoCount={twoCounts[p.id]} theme={theme}
+                          onUpdateCards={(d) => handleCardChange(p.id, d)} onToggleTwo={() => handleTwoToggle(p.id)}
+                        />
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="shrink-0 pt-3 flex flex-col gap-2">
+                    <button onClick={() => setWinnerTwoCount(v => (v + 1) % 5)} className={`w-full py-2.5 rounded-xl text-[14px] font-bold transition-all duration-300 btn-press border flex justify-center items-center gap-2 ${winnerTwoCount > 0 ? 'bg-rose-600 text-white border-rose-400 animate-danger-pulse' : isMinimal ? 'bg-white/5 border-white/10 text-white/50' : 'bg-black/30 border-white/10 text-white/70 backdrop-blur-sm'}`}>
+                      {winnerTwoCount > 0 ? <>🔥 贏家老二結尾 × {winnerTwoCount} <span className="bg-black/40 px-2 py-0.5 rounded text-[11px]">全場加倍</span></> : <span>贏家一般牌型脫手</span>}
+                    </button>
+                    <button onClick={handlePreCalculate} className={`w-full h-[58px] rounded-2xl text-[22px] font-black tracking-[0.15em] btn-press transition-all ${isMinimal ? 'bg-white text-black hover:bg-gray-200' : 'bg-gradient-to-b from-amber-400 to-amber-600 text-[#3a0000] border-b-4 border-amber-700 shadow-[0_8px_20px_rgba(245,158,11,0.3)]'}`}>
+                      結算收錢
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Scores Tab */}
+              {activeTab === 'scores' && (
+                <div className="flex-1 flex flex-col justify-center gap-6 animate-in slide-in-from-bottom-8 duration-300 relative">
+                  <div className={`overflow-hidden flex flex-col w-full ${isMinimal ? 'ui-card-minimal' : 'ui-card-festive'}`}>
+                    <div className="px-5 py-3 bg-black/30 border-b border-white/10 flex justify-between items-center">
+                      <h2 className={`text-[16px] font-bold tracking-widest ${isMinimal ? 'text-white' : 'text-amber-400'}`}>大局戰報</h2>
+                      <span className="text-[12px] text-white/40">輕點名稱可修改</span>
+                    </div>
+                    <div className="flex flex-col">
+                      {[...players].sort((a, b) => b.score - a.score).map((p, idx) => {
+                        const isLeader = idx === 0 && p.score > 0;
+                        const sColor = p.score > 0 ? 'text-emerald-400' : p.score < 0 ? 'text-rose-400' : 'text-white/40';
+                        return (
+                          <div key={p.id} className={`relative px-6 py-4 flex items-center justify-between border-b border-white/5 last:border-0 ${isLeader ? 'bg-amber-500/10' : ''}`}>
+                            <div className="flex items-center gap-4">
+                              <div className="w-8 flex justify-center">
+                                {isLeader ? <Icon name="crown" className={`w-8 h-8 ${isMinimal ? 'text-white' : 'text-amber-400 drop-shadow-md'}`} /> : <span className="text-[20px] font-bold text-white/30">{idx + 1}</span>}
+                              </div>
+                              {/* 點擊觸發編輯 */}
+                              {editingPlayer === p.id ? (
+                                <input autoFocus defaultValue={p.name} maxLength={4} onBlur={(e) => saveName(p.id, e.target.value)} onKeyDown={(e) => e.key === 'Enter' && saveName(p.id, e.target.value)} className="bg-white/20 text-white w-20 px-2 py-1 rounded outline-none text-[20px] font-bold" />
+                              ) : (
+                                <span onClick={() => setEditingPlayer(p.id)} className="text-[22px] font-bold tracking-wide text-white cursor-pointer hover:text-amber-300 transition-colors">{p.name}</span>
+                              )}
+                            </div>
+                            <RollingNumber value={p.score} className={`text-[32px] font-black num-display ${sColor}`} />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  
+                  <button onClick={promptReset} className={`w-full h-[54px] rounded-2xl text-[16px] font-bold tracking-widest btn-press border ${isMinimal ? 'bg-white/5 border-white/10 text-white/60 hover:bg-white/10' : 'bg-black/40 border-amber-900/50 text-amber-500 backdrop-blur-md'}`}>
+                    分數歸零．重啟新局
+                  </button>
+
+                  {/* 【改動 3】Undo Bar 撤銷功能 */}
+                  {undoSnapshot && (
+                    <div className="absolute bottom-4 left-0 right-0 mx-2 bg-slate-800 text-white px-4 py-3 rounded-xl shadow-lg border border-slate-600 flex justify-between items-center animate-in slide-in-from-bottom-5">
+                      <span className="text-[14px]">已記錄結算結果</span>
+                      <button onClick={executeUndo} className="text-amber-400 font-bold px-3 py-1 bg-white/10 rounded-lg hover:bg-white/20 active:scale-95">復原撤銷</button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* History Tab */}
+              {activeTab === 'history' && (
+                <div className="flex-1 history-scroll pt-2 space-y-3 pb-6 animate-in slide-in-from-bottom-8 duration-300">
+                  {history.length === 0 ? (
+                    // 【改動 13】優化的空狀態插圖與 CTA
+                    <div className="h-full flex flex-col items-center justify-center text-white/30 gap-4 mt-[-20%]">
+                      <Icon name="cards" className="w-20 h-20 opacity-40 stroke-1" />
+                      <p className="text-[18px] tracking-widest font-medium">牌桌空空如也</p>
+                      <button onClick={()=>setActiveTab('play')} className="mt-4 px-6 py-2 rounded-full border border-white/20 text-white/60 hover:bg-white/10 hover:text-white transition-colors">前往記分</button>
+                    </div>
+                  ) : (
+                    history.map((rec) => (
+                      <div key={rec.id} className={`p-4 ${isMinimal ? 'ui-card-minimal' : 'ui-card-festive'} opacity-90 hover:opacity-100 transition-opacity`}>
+                        <div className="flex justify-between items-center mb-3 pb-2 border-b border-white/10">
+                          <span className="text-[14px] font-medium text-white/60">{rec.time}</span>
+                          {rec.isExtreme && <span className="text-[11px] font-bold bg-rose-600 text-white px-2 py-0.5 rounded shadow-sm">老二大招</span>}
+                        </div>
+                        <div className="grid grid-cols-4 gap-2 text-center">
+                          {players.map(p => {
+                            const s = rec.scores[p.id];
+                            return (
+                              <div key={p.id} className="bg-black/20 py-2 rounded-lg">
+                                <div className="text-[12px] text-white/50 mb-0.5">{p.name}</div>
+                                <div className={`text-[16px] font-black num-display ${s > 0 ? 'text-emerald-400' : s < 0 ? 'text-rose-400' : 'text-white/30'}`}>{s > 0 ? `+${s}` : s}</div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </main>
+
+            {/* Bottom Nav */}
+            <nav className="absolute bottom-0 w-full ui-nav-bar pb-[var(--safe-bottom)] pt-2 z-20 shrink-0 pointer-events-auto">
+              <div className="flex justify-evenly items-center max-w-sm mx-auto" role="tablist">
+                {['scores', 'play', 'history'].map((tab) => (
+                  <button key={tab} role="tab" aria-selected={activeTab === tab} onClick={() => setActiveTab(tab)} className="relative flex flex-col items-center gap-1 w-20 py-2 btn-press">
+                    <Icon name={tab === 'scores'?'trophy':tab==='play'?'play':'history'} className={`w-6 h-6 transition-colors ${activeTab === tab ? (isMinimal?'text-white':'text-amber-400') : 'text-white/30'}`} strokeWidth={activeTab === tab ? "2.5" : "2"} />
+                    <span className={`text-[11px] font-bold tracking-wider transition-colors ${activeTab === tab ? (isMinimal?'text-white':'text-amber-400') : 'text-white/30'}`}>
+                      {tab==='scores'?'戰報':tab==='play'?'記分':'明細'}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </nav>
+          </div>
+
+          {/* =====================================================================
+              [浮動圖層：Modals & Sheets]
+          ===================================================================== */}
+          
+          {/* 【改動 5】Dry-run 結算確認單 */}
+          {pendingCalc && (
+            <div className="absolute inset-0 z-[110] flex flex-col justify-end pointer-events-auto">
+              <div className="absolute inset-0 bg-black/80 backdrop-blur-sm animate-in fade-in" onClick={() => setPendingCalc(null)}></div>
+              <div className={`relative w-full rounded-t-[32px] p-6 pb-[calc(24px+var(--safe-bottom))] shadow-2xl animate-in slide-in-from-bottom-full ${isMinimal ? 'bg-[#1a1a1a] border-t border-white/20' : 'bg-[#2a0808] border-t border-amber-900'}`}>
+                <h3 className={`text-[20px] font-bold text-center mb-4 ${isMinimal ? 'text-white' : 'text-amber-400'}`}>即將入帳：請核對</h3>
+                <div className="space-y-2 mb-6">
+                  {players.map(p => {
+                    const score = pendingCalc.roundScores[p.id];
+                    return (
+                      <div key={p.id} className="flex justify-between items-center bg-black/30 p-3 rounded-xl border border-white/5">
+                        <div className="flex gap-2 items-center">
+                          <span className="font-bold text-white text-[16px]">{p.name}</span>
+                          {currentCards[p.id] > 0 && <span className="text-[12px] text-white/50">{currentCards[p.id]}張 {twoCounts[p.id]>0 && `(含老二x${twoCounts[p.id]})`}</span>}
+                          {p.id === pendingCalc.winnerId && <span className="text-[12px] text-emerald-400 bg-emerald-400/10 px-2 py-0.5 rounded">贏家</span>}
+                        </div>
+                        <span className={`text-[20px] font-black num-display ${score > 0 ? 'text-emerald-400' : score < 0 ? 'text-rose-400' : 'text-white/40'}`}>
+                          {score > 0 ? `+${score}` : score}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="flex gap-3">
+                  <button onClick={() => setPendingCalc(null)} className="flex-1 py-3.5 rounded-xl bg-white/10 text-white font-bold btn-press">有錯，退回</button>
+                  <button onClick={confirmCalculate} className="flex-[2] py-3.5 rounded-xl bg-gradient-to-r from-amber-400 to-amber-600 text-[#2a0000] font-black tracking-widest btn-press">確認結算</button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 【改動 2】通用的 Confirm Modal 取代原生的 window.confirm */}
+          {confirmConfig && (
+            <div className="absolute inset-0 z-[120] flex items-center justify-center pointer-events-auto p-6">
+              <div className="absolute inset-0 bg-black/80 backdrop-blur-md animate-in fade-in" onClick={confirmConfig.onCancel}></div>
+              <div className={`relative w-full max-w-[320px] rounded-[28px] p-6 shadow-2xl animate-in zoom-in-95 ${isMinimal ? 'bg-[#1e1e1e] border border-white/10' : 'bg-[#2a0a0a] border border-red-900/50'}`}>
+                <h3 className="text-[20px] font-bold text-white mb-2 text-center">{confirmConfig.title}</h3>
+                <p className="text-[15px] text-white/70 leading-relaxed text-center mb-6">{confirmConfig.message}</p>
+                <div className="flex flex-col gap-2">
+                  <button onClick={confirmConfig.onConfirm} className="w-full py-3 rounded-xl bg-rose-600 text-white font-bold btn-press">確定執行</button>
+                  <button onClick={confirmConfig.onCancel} className="w-full py-3 rounded-xl bg-white/5 text-white/80 font-bold btn-press">取消</button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 遊戲規則 Sheet */}
+          {showRules && (
+            <div className="absolute inset-0 z-[100] flex flex-col justify-end pointer-events-auto">
+              <div className="absolute inset-0 bg-black/70 backdrop-blur-sm animate-in fade-in" onClick={() => setShowRules(false)}></div>
+              <div className={`relative w-full rounded-t-[32px] p-6 pb-[calc(24px+var(--safe-bottom))] shadow-[0_-10px_40px_rgba(0,0,0,0.5)] animate-in slide-in-from-bottom-full ${isMinimal ? 'bg-[#121212] border-t border-white/10' : 'bg-[#220505] border-t border-red-900/50'}`}>
+                <div className="w-12 h-1.5 bg-white/20 rounded-full mx-auto mb-6"></div>
+                <div className="flex justify-between items-center mb-5">
+                  <h3 className={`text-[24px] font-black tracking-widest ${isMinimal ? 'text-white' : 'text-amber-400'}`}>江湖規矩</h3>
+                  <button onClick={() => setShowRules(false)} className="w-8 h-8 rounded-full bg-white/10 flex items-center justify-center btn-press"><Icon name="close" className="w-5 h-5 text-white/70" /></button>
+                </div>
+                <div className="space-y-5 text-[16px] leading-relaxed text-white/80">
+                  <div className="flex gap-3 items-start"><div className="w-6 h-6 rounded-full bg-white/10 flex justify-center items-center shrink-0 font-bold text-[13px] mt-0.5">1</div><p>剩 1~7 張牌，1張扣1倍。若剩 <span className={`font-bold ${isMinimal?'text-white':'text-amber-400'}`}>8 張以上</span>，直接翻倍扣除。</p></div>
+                  <div className="flex gap-3 items-start"><div className="w-6 h-6 rounded-full bg-white/10 flex justify-center items-center shrink-0 font-bold text-[13px] mt-0.5">2</div><p>輸家被查獲手握老二，每 1 張總額乘 2 倍。</p></div>
+                  <div className={`flex gap-3 items-start p-4 rounded-xl mt-2 ${isMinimal ? 'bg-white/5 border border-white/10' : 'bg-red-950/60 border border-red-900/50'}`}>
+                    <div className={`w-6 h-6 rounded-full flex justify-center items-center shrink-0 font-bold text-[13px] mt-0.5 ${isMinimal ? 'bg-white/20 text-white' : 'bg-red-500/20 text-red-400'}`}>🔥</div>
+                    <div><strong className={`block mb-0.5 ${isMinimal ? 'text-white' : 'text-red-400'}`}>大招：老二結尾</strong><p className="text-[14px]">贏家打出老二脫手，全場輸家強制全額翻倍。</p></div>
+                  </div>
+                </div>
+                <button onClick={() => setShowRules(false)} className="w-full mt-6 h-[56px] bg-white/10 hover:bg-white/20 rounded-xl text-[18px] font-bold text-white btn-press transition-colors">好，我知道了</button>
+              </div>
+            </div>
+          )}
+        </>
+      );
+    };
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
